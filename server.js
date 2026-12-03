@@ -1,21 +1,19 @@
-require('dotenv').config(); // 👈 Carga las variables de tu archivo .env
+require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
-const { Pool } = require('pg'); // 👈 Usamos PostgreSQL en lugar de SQLite
+const { Pool } = require('pg');
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 
-// Configuramos la conexión a Supabase
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: {
-    rejectUnauthorized: false // Requerido por Supabase para conexiones externas
+    rejectUnauthorized: false
   }
 });
 
-// Función para inicializar y verificar las tablas en Supabase
 async function initDB() {
   try {
     await pool.query(`
@@ -41,27 +39,110 @@ async function initDB() {
   }
 }
 
-const SECCIONES = [
-  { id: 1, premio: "$300 pesos", esPremio: true, color: "#FF4D4D" },
-  { id: 2, premio: "$250 pesos", esPremio: true, color: "#4DA6FF" },
-  { id: 3, premio: "$150 pesos", esPremio: true, color: "#FFD700" },
-  { id: 4, premio: "$50 pesos",  esPremio: true, color: "#4DFF88" },
-  { id: 5, premio: "Bono de $20 pesos",  esPremio: true, color: "#9b59b6" },
-  { id: 6, premio: "1 Giro Extra", esPremio: false, esGiroExtra: true, color: "#ff8c00" },
-  { id: 7, premio: "2 Giros Extras", esPremio: false, esGiroExtra: true, color: "#e67e22" },
-  { id: 8, premio: "Suerte para la próxima", esPremio: false, color: "#CCCCCC" }
-];
-
-const PREMIOS_CONFIG = [
+const PREMIOS_DEFAULT = [
   { premio: "$300 pesos", cantidad: 1 },
   { premio: "$250 pesos", cantidad: 1 },
   { premio: "$150 pesos", cantidad: 1 },
-  { premio: "$50 pesos",  cantidad: 4 },
-  { premio: "Bono de $20 pesos",  cantidad: 30 },
-  { premio: "Suerte para la próxima", cantidad: 63 }
+  { premio: "$50 pesos", cantidad: 4 },
+  { premio: "Bono de $20 pesos", cantidad: 30 }
 ];
 
-// Función principal para iniciar la base de datos y levantar el servidor ordenadamente
+const PALETA_SECCIONES = [
+  { esPremio: true, color: "#FF4D4D" },
+  { esPremio: true, color: "#4DA6FF" },
+  { esPremio: true, color: "#FFD700" },
+  { esPremio: true, color: "#4DFF88" },
+  { esPremio: true, color: "#9b59b6" },
+  { esPremio: true, color: "#00bcd4" },
+  { esPremio: true, color: "#ec4899" },
+  { esPremio: true, color: "#14b8a6" }
+];
+
+function normalizarListaPremios(lista) {
+  if (!Array.isArray(lista)) return PREMIOS_DEFAULT;
+  const limpios = lista
+    .map(item => ({
+      premio: typeof item?.premio === 'string' ? item.premio.trim() : '',
+      cantidad: Math.max(0, parseInt(item?.cantidad, 10) || 0)
+    }))
+    .filter(item => item.premio.length > 0 && item.cantidad > 0);
+
+  return limpios.length > 0 ? limpios : PREMIOS_DEFAULT;
+}
+
+async function obtenerPremiosConfigActual() {
+  const res = await pool.query("SELECT datos FROM configuracion_rifa WHERE id = 2");
+  if (res.rows.length > 0 && res.rows[0].datos) {
+    try {
+      return normalizarListaPremios(JSON.parse(res.rows[0].datos));
+    } catch (e) {
+      return PREMIOS_DEFAULT;
+    }
+  }
+  return PREMIOS_DEFAULT;
+}
+
+async function guardarPremiosConfigActual(lista) {
+  const normalizada = normalizarListaPremios(lista);
+  await pool.query(
+    `INSERT INTO configuracion_rifa (id, datos) VALUES (2, $1)
+     ON CONFLICT (id) DO UPDATE SET datos = EXCLUDED.datos`,
+    [JSON.stringify(normalizada)]
+  );
+  return normalizada;
+}
+
+function construirSeccionesRuleta(premiosConfig) {
+  const nombresUnicos = [];
+  for (const item of premiosConfig) {
+    if (
+      item.premio &&
+      !nombresUnicos.includes(item.premio) &&
+      item.premio !== "1 Giro Extra" &&
+      item.premio !== "2 Giros Extras" &&
+      item.premio !== "Suerte para la próxima"
+    ) {
+      nombresUnicos.push(item.premio);
+    }
+  }
+
+  let nextId = 1;
+  const secciones = nombresUnicos.map((nombrePremio, idx) => {
+    const estilo = PALETA_SECCIONES[idx % PALETA_SECCIONES.length];
+    return {
+      id: nextId++,
+      premio: nombrePremio,
+      esPremio: true,
+      color: estilo.color
+    };
+  });
+
+  secciones.push({
+    id: nextId++,
+    premio: "1 Giro Extra",
+    esPremio: false,
+    esGiroExtra: true,
+    color: "#ff8c00"
+  });
+
+  secciones.push({
+    id: nextId++,
+    premio: "2 Giros Extras",
+    esPremio: false,
+    esGiroExtra: true,
+    color: "#e67e22"
+  });
+
+  secciones.push({
+    id: nextId++,
+    premio: "Suerte para la próxima",
+    esPremio: false,
+    color: "#CCCCCC"
+  });
+
+  return secciones;
+}
+
 async function main() {
   try {
     await initDB();
@@ -87,15 +168,42 @@ function generarCodigo5() {
   return resultado;
 }
 
-app.get('/api/ruleta-config', (req, res) => {
-  res.json({ secciones: SECCIONES });
+app.get('/api/ruleta-config', async (req, res) => {
+  try {
+    const premiosConfig = await obtenerPremiosConfigActual();
+    const secciones = construirSeccionesRuleta(premiosConfig);
+    res.json({ secciones, premiosConfig });
+  } catch (err) {
+    console.error("Error al obtener configuración de ruleta:", err);
+    res.status(500).json({ error: "Error en el servidor" });
+  }
+});
+
+app.get('/api/premios-config', async (req, res) => {
+  try {
+    const premiosConfig = await obtenerPremiosConfigActual();
+    res.json({ premios: premiosConfig });
+  } catch (err) {
+    console.error("Error al obtener premios configurados:", err);
+    res.status(500).json({ error: "Error en el servidor" });
+  }
+});
+
+app.post('/api/premios-config', async (req, res) => {
+  try {
+    const guardados = await guardarPremiosConfigActual(req.body?.premios);
+    const secciones = construirSeccionesRuleta(guardados);
+    res.json({ success: true, premios: guardados, secciones });
+  } catch (err) {
+    console.error("Error al guardar premios configurados:", err);
+    res.status(500).json({ success: false, error: "Error al guardar premios" });
+  }
 });
 
 // ==========================================
-// 🆕 NUEVOS ENDPOINTS PARA LA TABLA DE LA RIFA
+// ENDPOINTS PARA LA TABLA DE LA RIFA
 // ==========================================
 
-// Endpoint para obtener la lista sincronizada desde Supabase
 app.get('/api/rifa/numeros', async (req, res) => {
   try {
     const result = await pool.query("SELECT datos FROM configuracion_rifa WHERE id = 1");
@@ -110,7 +218,6 @@ app.get('/api/rifa/numeros', async (req, res) => {
   }
 });
 
-// Endpoint para guardar la lista completa en Supabase de forma persistente
 app.post('/api/rifa/guardar', async (req, res) => {
   try {
     const nuevosNumeros = req.body;
@@ -140,6 +247,9 @@ app.post('/api/girar', async (req, res) => {
   }
 
   try {
+    const premiosConfig = await obtenerPremiosConfigActual();
+    const secciones = construirSeccionesRuleta(premiosConfig);
+
     const result = await pool.query('SELECT * FROM folios WHERE codigo = $1', [codigoLimpio]);
 
     if (result.rows.length === 0) {
@@ -161,66 +271,58 @@ app.post('/api/girar', async (req, res) => {
     let indiceGanador;
     let nuevosGirosRestantes = folioReg.giros_restantes;
 
-    // CASO 1: Si tiene 2 giros extras pendientes (es su primer tiro)
     if (folioReg.tipo_giro_extra === 2 && folioReg.giros_restantes === 3) {
-      indiceGanador = SECCIONES.findIndex(s => s.premio === "2 Giros Extras");
-      nuevosGirosRestantes = 2; // Quedan 2 giros por delante
+      indiceGanador = secciones.findIndex(s => s.premio === "2 Giros Extras");
+      nuevosGirosRestantes = 2;
 
       await pool.query('UPDATE folios SET giros_restantes = $1 WHERE id = $2', [nuevosGirosRestantes, folioReg.id]);
 
       return res.json({
         exito: true,
-        indiceGanador: indiceGanador >= 0 ? indiceGanador : 6,
-        resultado: SECCIONES[indiceGanador >= 0 ? indiceGanador : 6],
+        indiceGanador: indiceGanador >= 0 ? indiceGanador : secciones.length - 2,
+        resultado: secciones[indiceGanador >= 0 ? indiceGanador : secciones.length - 2],
         girosRestantes: nuevosGirosRestantes,
         esUltimoGiro: false,
         mensaje: "¡Felicidades! Caíste en 2 Giros Extras. ¡Presiona el botón para girar de nuevo!"
       });
     }
-
-    // CASO 2: Si está gastando el primer giro extra de esos 2 (debe caer en "Suerte para la próxima")
     else if (folioReg.tipo_giro_extra === 2 && folioReg.giros_restantes === 2) {
-      indiceGanador = SECCIONES.findIndex(s => s.premio === "Suerte para la próxima");
-      nuevosGirosRestantes = 1; // Queda 1 tiro final
+      indiceGanador = secciones.findIndex(s => s.premio === "Suerte para la próxima");
+      nuevosGirosRestantes = 1;
 
       await pool.query('UPDATE folios SET giros_restantes = $1 WHERE id = $2', [nuevosGirosRestantes, folioReg.id]);
 
       return res.json({
         exito: true,
-        indiceGanador: indiceGanador >= 0 ? indiceGanador : 7,
-        resultado: SECCIONES[indiceGanador >= 0 ? indiceGanador : 7],
+        indiceGanador: indiceGanador >= 0 ? indiceGanador : secciones.length - 1,
+        resultado: secciones[indiceGanador >= 0 ? indiceGanador : secciones.length - 1],
         girosRestantes: nuevosGirosRestantes,
         esUltimoGiro: false,
         mensaje: "¡Cerca!. ¡Te queda tu último giro extra, presiona el botón!"
       });
     }
-
-    // CASO 3: Si tiene 1 giro extra pendiente (es su primer tiro y cae en "1 Giro Extra")
     else if (folioReg.tipo_giro_extra === 1 && folioReg.giros_restantes === 2) {
-      indiceGanador = SECCIONES.findIndex(s => s.premio === "1 Giro Extra");
-      nuevosGirosRestantes = 1; // Queda 1 tiro final
+      indiceGanador = secciones.findIndex(s => s.premio === "1 Giro Extra");
+      nuevosGirosRestantes = 1;
 
       await pool.query('UPDATE folios SET giros_restantes = $1 WHERE id = $2', [nuevosGirosRestantes, folioReg.id]);
 
       return res.json({
         exito: true,
-        indiceGanador: indiceGanador >= 0 ? indiceGanador : 5,
-        resultado: SECCIONES[indiceGanador >= 0 ? indiceGanador : 5],
+        indiceGanador: indiceGanador >= 0 ? indiceGanador : secciones.length - 3,
+        resultado: secciones[indiceGanador >= 0 ? indiceGanador : secciones.length - 3],
         girosRestantes: nuevosGirosRestantes,
         esUltimoGiro: false,
         mensaje: "¡Felicidades! Ganaste 1 Giro Extra. ¡Presiona el botón para girar de nuevo!"
       });
     }
-
-    // CASO 4: Es su tiro definitivo (Premio real asignado o Suerte final)
     else {
       const premioAsignadoTexto = folioReg.premio_asignado;
-      indiceGanador = SECCIONES.findIndex(s => s.premio === premioAsignadoTexto);
-      if (indiceGanador === -1) indiceGanador = 7;
+      indiceGanador = secciones.findIndex(s => s.premio === premioAsignadoTexto);
+      if (indiceGanador === -1) indiceGanador = secciones.length - 1;
 
-      const resultado = SECCIONES[indiceGanador];
+      const resultado = secciones[indiceGanador];
 
-      // Generación exacta de la hora local de Sonora usando zona horaria con formato numérico seguro
       const fechaLocalObj = new Date(new Date().toLocaleString("en-US", { timeZone: "America/Hermosillo" }));
       const dia = String(fechaLocalObj.getDate()).padStart(2, '0');
       const mes = String(fechaLocalObj.getMonth() + 1).padStart(2, '0');
@@ -232,7 +334,7 @@ app.post('/api/girar', async (req, res) => {
       
       const ampm = hora24 >= 12 ? 'p. m.' : 'a. m.';
       let hora12 = hora24 % 12;
-      hora12 = hora12 ? hora12 : 12; // Si es 0 se convierte en 12
+      hora12 = hora12 ? hora12 : 12;
       const horaStr = String(hora12).padStart(2, '0');
 
       const fechaHoraLocal = `${dia}/${mes}/${anio}, ${horaStr}:${minutos}:${segundos} ${ampm}`;
@@ -317,12 +419,24 @@ app.post('/api/admin/asignar-premios', async (req, res) => {
       return res.status(400).json({ error: "Primero debes generar los 100 códigos." });
     }
 
+    let premiosActivos;
+    if (Array.isArray(req.body?.premios) && req.body.premios.length > 0) {
+      premiosActivos = await guardarPremiosConfigActual(req.body.premios);
+    } else {
+      premiosActivos = await obtenerPremiosConfigActual();
+    }
+
     let bolsaPremios = [];
-    PREMIOS_CONFIG.forEach(p => {
-      for (let i = 0; i < p.cantidad; i++) {
+    premiosActivos.forEach(p => {
+      const cant = Math.max(0, parseInt(p.cantidad, 10) || 0);
+      for (let i = 0; i < cant; i++) {
         bolsaPremios.push(p.premio);
       }
     });
+
+    while (bolsaPremios.length < folios.length) {
+      bolsaPremios.push("Suerte para la próxima");
+    }
 
     for (let i = bolsaPremios.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
@@ -334,7 +448,14 @@ app.post('/api/admin/asignar-premios', async (req, res) => {
       await pool.query('UPDATE folios SET premio_asignado = $1 WHERE id = $2', [premioAsignado, folios[i].id]);
     }
 
-    res.json({ exito: true, mensaje: "Premios asignados correctamente." });
+    const seccionesActualizadas = construirSeccionesRuleta(premiosActivos);
+
+    res.json({
+      exito: true,
+      mensaje: "Premios asignados y ruleta actualizada correctamente.",
+      secciones: seccionesActualizadas,
+      premios: premiosActivos
+    });
   } catch (err) {
     console.error("Error al asignar premios:", err);
     res.status(500).json({ error: "Error al asignar premios." });
@@ -388,10 +509,9 @@ app.delete('/api/admin/folios/:id', async (req, res) => {
 app.delete('/api/admin/folios-todos', async (req, res) => {
   try {
     await pool.query('DELETE FROM folios');
-    // En PostgreSQL no requerimos sqlite_sequence, pero podemos reiniciar el autoincrement opcionalmente si se desea con ALTER SEQUENCE o TRUNCATE
-    await pool.query('DELETE FROM configuracion_rifa');
+    await pool.query('DELETE FROM configuracion_rifa WHERE id = 1');
 
-    res.json({ exito: true, mensaje: "Se han eliminado todos los folios y la configuración de la rifa por completo." });
+    res.json({ exito: true, mensaje: "Se han eliminado todos los folios y la tabla de la rifa por completo." });
   } catch (err) {
     console.error("Error al vaciar tablas:", err);
     res.status(500).json({ error: "Error al eliminar todos los folios." });
