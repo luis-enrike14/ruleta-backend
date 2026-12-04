@@ -25,8 +25,11 @@ async function initDB() {
         tipo_giro_extra INTEGER DEFAULT 0,
         premio_asignado TEXT DEFAULT 'Sin asignar',
         premio_ganado TEXT,
-        fecha_uso TEXT
+        fecha_uso TEXT,
+        etiqueta_par TEXT
       );
+
+      ALTER TABLE folios ADD COLUMN IF NOT EXISTS etiqueta_par TEXT;
 
       CREATE TABLE IF NOT EXISTS configuracion_rifa (
         id INTEGER PRIMARY KEY,
@@ -59,22 +62,21 @@ const PALETA_SECCIONES = [
 ];
 
 function normalizarListaPremios(lista) {
-  if (!Array.isArray(lista)) return PREMIOS_DEFAULT;
-  const limpios = lista
+  if (!Array.isArray(lista)) return [];
+  return lista
     .map(item => ({
       premio: typeof item?.premio === 'string' ? item.premio.trim() : '',
       cantidad: Math.max(0, parseInt(item?.cantidad, 10) || 0)
     }))
     .filter(item => item.premio.length > 0 && item.cantidad > 0);
-
-  return limpios.length > 0 ? limpios : PREMIOS_DEFAULT;
 }
 
 async function obtenerPremiosConfigActual() {
   const res = await pool.query("SELECT datos FROM configuracion_rifa WHERE id = 2");
   if (res.rows.length > 0 && res.rows[0].datos) {
     try {
-      return normalizarListaPremios(JSON.parse(res.rows[0].datos));
+      const parsed = JSON.parse(res.rows[0].datos);
+      return Array.isArray(parsed) ? parsed : PREMIOS_DEFAULT;
     } catch (e) {
       return PREMIOS_DEFAULT;
     }
@@ -83,7 +85,7 @@ async function obtenerPremiosConfigActual() {
 }
 
 async function guardarPremiosConfigActual(lista) {
-  const normalizada = normalizarListaPremios(lista);
+  const normalizada = Array.isArray(lista) ? normalizarListaPremios(lista) : [];
   await pool.query(
     `INSERT INTO configuracion_rifa (id, datos) VALUES (2, $1)
      ON CONFLICT (id) DO UPDATE SET datos = EXCLUDED.datos`,
@@ -141,6 +143,21 @@ function construirSeccionesRuleta(premiosConfig) {
   });
 
   return secciones;
+}
+
+function formatearDosDigitos(num) {
+  if (num === 100 || num === 0) return "00";
+  return String(num).padStart(2, "0");
+}
+
+function generarPares50() {
+  const pares = [];
+  for (let i = 1; i <= 50; i++) {
+    const izq = formatearDosDigitos(i);
+    const der = formatearDosDigitos(i + 50);
+    pares.push(`${izq}-${der}`);
+  }
+  return pares;
 }
 
 async function main() {
@@ -365,7 +382,7 @@ app.post('/api/girar', async (req, res) => {
 
 app.get('/api/admin/folios', async (req, res) => {
   try {
-    const result = await pool.query('SELECT * FROM folios ORDER BY id DESC');
+    const result = await pool.query('SELECT * FROM folios ORDER BY id ASC');
     res.json({ folios: result.rows });
   } catch (err) {
     res.status(500).json({ error: "Error al consultar folios." });
@@ -401,7 +418,10 @@ app.post('/api/admin/generar-aleatorios', async (req, res) => {
     }
 
     for (let codigo of codigosUnicos) {
-      await pool.query('INSERT INTO folios (codigo, premio_asignado, giros_restantes, tipo_giro_extra) VALUES ($1, $2, 1, 0)', [codigo, 'Sin asignar']);
+      await pool.query(
+        'INSERT INTO folios (codigo, premio_asignado, giros_restantes, tipo_giro_extra, etiqueta_par) VALUES ($1, $2, 1, 0, NULL)',
+        [codigo, 'Sin asignar']
+      );
     }
 
     res.json({ exito: true, creados: 100 });
@@ -411,16 +431,41 @@ app.post('/api/admin/generar-aleatorios', async (req, res) => {
   }
 });
 
+app.post('/api/admin/generar-50-pares', async (req, res) => {
+  try {
+    await pool.query('DELETE FROM folios');
+
+    const pares = generarPares50();
+    let codigosUnicos = new Set();
+    while (codigosUnicos.size < pares.length) {
+      codigosUnicos.add(generarCodigo5());
+    }
+
+    const listaCodigos = Array.from(codigosUnicos);
+    for (let i = 0; i < pares.length; i++) {
+      await pool.query(
+        'INSERT INTO folios (codigo, premio_asignado, giros_restantes, tipo_giro_extra, etiqueta_par) VALUES ($1, $2, 1, 0, $3)',
+        [listaCodigos[i], 'Sin asignar', pares[i]]
+      );
+    }
+
+    res.json({ exito: true, creados: pares.length, pares });
+  } catch (err) {
+    console.error("Error al generar 50 pares:", err);
+    res.status(500).json({ error: "Error al generar los 50 pares." });
+  }
+});
+
 app.post('/api/admin/asignar-premios', async (req, res) => {
   try {
-    const result = await pool.query('SELECT id FROM folios');
+    const result = await pool.query('SELECT id FROM folios ORDER BY id ASC');
     const folios = result.rows;
     if (folios.length === 0) {
-      return res.status(400).json({ error: "Primero debes generar los 100 códigos." });
+      return res.status(400).json({ error: "Primero debes generar los códigos o pares." });
     }
 
     let premiosActivos;
-    if (Array.isArray(req.body?.premios) && req.body.premios.length > 0) {
+    if (Array.isArray(req.body?.premios)) {
       premiosActivos = await guardarPremiosConfigActual(req.body.premios);
     } else {
       premiosActivos = await obtenerPremiosConfigActual();
@@ -452,7 +497,7 @@ app.post('/api/admin/asignar-premios', async (req, res) => {
 
     res.json({
       exito: true,
-      mensaje: "Premios asignados y ruleta actualizada correctamente.",
+      mensaje: `Premios asignados a los ${folios.length} registros y ruleta actualizada correctamente.`,
       secciones: seccionesActualizadas,
       premios: premiosActivos
     });
